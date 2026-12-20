@@ -1,0 +1,10 @@
+{
+  "name": "power-platform-skills-devin",
+  "version": "0.1.0",
+  "description": "Installer for Microsoft's Power Platform skills in Devin Desktop / Devin CLI (local only)",
+  "license": "MIT",
+  "private": true,
+  "bin": { "power-platform-skills-devin": "install.js" },
+  "engines": { "node": ">=18" },
+  "scripts": { "test": "node --test test/install.test.js" }
+}

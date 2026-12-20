@@ -1,0 +1,36 @@
+#!/usr/bin/env node
+// Minimal stand-in for the `devin` CLI, for tests. Behaviour mirrors only what the docs state.
+// State lives in the JSON file named by FAKE_DEVIN_STATE: { local: {name: dir}, personal: [name], calls: [] }.
+"use strict";
+const fs = require("fs");
+const path = require("path");
+
+const file = process.env.FAKE_DEVIN_STATE;
+const state = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : { local: {}, personal: [], calls: [] };
+const args = process.argv.slice(2);
+state.calls.push(args);
+const save = () => fs.writeFileSync(file, JSON.stringify(state));
+const done = (code, msg) => { save(); if (msg) (code ? console.error : console.log)(msg); process.exit(code); };
+
+if (args[0] === "--version") done(0, "devin 0.0.0-fake");
+if (process.env.FAKE_DEVIN_SIGNED_OUT) done(1, "Not signed in. Run `devin auth login`.");
+
+if (args[0] === "plugins" && args[1] === "list") {
+  const names = [...Object.keys(state.local), ...state.personal];
+  done(0, names.map((n) => `${n}  1.0.0`).join("\n"));
+}
+if (args[0] === "plugins" && args[1] === "install") {
+  const dir = args[args.indexOf("--local") + 1];
+  if (!args.includes("--local")) done(1, "fake: tests only expect --local installs");
+  if (!args.includes("--yes")) done(1, "fake: trust prompt needs --yes without a terminal");
+  const manifest = JSON.parse(fs.readFileSync(path.join(dir, ".claude-plugin", "plugin.json"), "utf8"));
+  state.local[manifest.name] = dir;
+  done(0, `Installed ${manifest.name}`);
+}
+if (args[0] === "plugins" && args[1] === "remove") {
+  const name = args[2];
+  if (args.includes("--local") && state.personal.includes(name)) done(1, "cannot remove a personal plugin with --local");
+  delete state.local[name];
+  done(0, `Removed ${name}`);
+}
+done(1, `fake devin: unsupported ${args.join(" ")}`);

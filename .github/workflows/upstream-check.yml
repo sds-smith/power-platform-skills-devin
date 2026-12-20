@@ -1,0 +1,33 @@
+# Catches upstream changes that break the installer: runs the real installer against
+# microsoft/power-platform-skills `main` with a stand-in `devin`, and fails if any manifest
+# plugin cannot be resolved (new source type, moved folder, renamed manifest...).
+name: upstream-check
+on:
+  schedule: [{ cron: "17 6 * * *" }]
+  workflow_dispatch:
+  pull_request:
+    paths: [install.js, test/**, .github/workflows/upstream-check.yml]
+permissions:
+  contents: read
+  issues: write
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Run installer against upstream main (with and without dataverse)
+        shell: bash
+        run: node test/upstream-check.js
+      - name: Open an issue on scheduled failure
+        if: failure() && github.event_name == 'schedule' && matrix.os == 'ubuntu-latest'
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gh issue list --label upstream-break --state open --json number -q '.[0].number' | grep -q . \
+            || gh issue create --label upstream-break --title "Installer broke against upstream main" \
+               --body "The scheduled upstream-check failed: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
