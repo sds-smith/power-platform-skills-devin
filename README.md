@@ -12,13 +12,13 @@ time it runs, so new upstream plugins and fixes are picked up by re-running it.
 macOS / Linux:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/<owner>/power-platform-skills-devin/main/install.js | node - --yes
+curl -fsSL https://raw.githubusercontent.com/sds-smith/power-platform-skills-devin/main/install.js | node - --yes
 ```
 
 Windows (PowerShell):
 
 ```powershell
-irm https://raw.githubusercontent.com/<owner>/power-platform-skills-devin/main/install.js | node - --yes
+irm https://raw.githubusercontent.com/sds-smith/power-platform-skills-devin/main/install.js | node - --yes
 ```
 
 Needs Node 18+, git and the Devin CLI signed in (`devin auth login`). `--yes` accepts Devin's plugin trust prompt,
