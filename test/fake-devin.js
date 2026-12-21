@@ -19,6 +19,13 @@ if (args[0] === "plugins" && args[1] === "list") {
   const names = [...Object.keys(state.local), ...state.personal];
   done(0, names.map((n) => `${n}  1.0.0`).join("\n"));
 }
+if (args[0] === "plugins" && args[1] === "info") {
+  const name = args[2];
+  if ((process.env.FAKE_DEVIN_AMBIGUOUS || "").split(",").includes(name)) done(1, `Error: '${name}' is ambiguous — multiple installed plugins share that name; re-run with one of: repo#plugins/${name}, plugins/${name}`);
+  const src = state.local[name];
+  if (!src) done(1, `Error: no plugin named ${name}`);
+  done(0, `${name}\n\n  Version      1.0.0\n  Source       ${fs.existsSync(src) ? src : "https://github.com/" + src}\n`);
+}
 if (args[0] === "plugins" && args[1] === "install") {
   const dir = args[args.indexOf("--local") + 1];
   if (!args.includes("--local")) done(1, "fake: tests only expect --local installs");

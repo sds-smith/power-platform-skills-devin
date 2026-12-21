@@ -556,6 +556,20 @@ async function latestUpstreamCommit(d) {
 const IN_PLACE_UPDATE_REFUSED = /could not be read; the installed version is kept/i;
 
 /** What we hand to `devin plugins install --local`: a clone folder (pinned mode) or `owner/repo#path`. */
+/**
+ * Does the Source line from `devin plugins info` match how this run would install the plugin?
+ * Devin treats a GitHub install and a folder install of the same plugin as different entries, so installing one
+ * over the other adds a duplicate. Returns null when the line is not understood (then nothing is removed).
+ */
+function sourceMatches(infoOutput, p) {
+  const m = /^\s*Source\s+(\S.*?)\s*$/m.exec(infoOutput);
+  if (!m) return null;
+  const src = m[1];
+  const gitLike = /^https?:\/\//i.test(src) || src.includes("#");
+  if (p.cloneDir) return !gitLike; // pinned run: only a GitHub-sourced entry is known to be a different source
+  return src.endsWith(`${p.slug}${p.subdir === "." ? "" : "#" + p.subdir}`);
+}
+
 const installSource = (p) => p.cloneDir || `${p.slug}${p.subdir === "." ? "" : "#" + p.subdir}`;
 
 function installPlugins(d, devinFile, plans, options, report) {
@@ -605,7 +619,18 @@ function installPlugins(d, devinFile, plans, options, report) {
     let removed = false;
     if (listed && options.reinstall) { if (!removeLocal()) continue; removed = true; }
 
-    const updating = listed && !options.reinstall;
+    // An existing entry from a different source (GitHub vs pinned folder) would become a duplicate: replace it instead.
+    let switched = false;
+    if (listed && !options.reinstall) {
+      const info = devin(["plugins", "info", p.devinName]);
+      const dup = !info.ok && /ambiguous/i.test(info.output);
+      if (dup || (info.ok && sourceMatches(info.output, p) === false)) {
+        out.warn(`${p.name}: the existing install ${dup ? "has several entries" : "came from a different source"} than this run (${installSource(p)}); replacing it so there is no duplicate`);
+        if (!removeLocal()) continue;
+        removed = true; switched = true;
+      }
+    }
+    const updating = listed && !options.reinstall && !switched;
     out.info(`${updating ? "Updating" : "Installing"} ${p.name}...`);
     // Re-installing over an existing install was observed to leave a single entry, so a re-run is also the update path.
     let r = devin(installArgs, { inherit: interactive });
@@ -620,7 +645,7 @@ function installPlugins(d, devinFile, plans, options, report) {
     }
     if (r.ok) {
       out.ok(`${p.name} ${updating ? "updated" : "installed"} (this machine only)`);
-      (updating ? report.updated : report.installed).push(p.name);
+      (switched ? report.switched : updating ? report.updated : report.installed).push(p.name);
     } else if (removed) {
       out.fail(`${p.name} was removed and could not be installed again: ${first(r.output)}`);
       out.info(`It is currently NOT installed. Retry with:  devin plugins install --local ${installSource(p)} --yes`);
@@ -723,7 +748,7 @@ async function main(argv = process.argv.slice(2), deps = {}) {
   }
   out.info(`Plugins: ${plans.map((p) => p.name).join(", ") || "(none)"}`);
 
-  const report = { installed: [], updated: [], skipped: skipped.map((name) => ({ name, why: `opt-in (${OPT_IN_PLUGINS[name]})` })), failed: [], unverified: [], mcpWarnings, commit };
+  const report = { installed: [], updated: [], switched: [], skipped: skipped.map((name) => ({ name, why: `opt-in (${OPT_IN_PLUGINS[name]})` })), failed: [], unverified: [], mcpWarnings, commit };
   out.header("Installing into Devin (this machine only)");
   installPlugins(d, devin.file, plans, options, report);
 
@@ -739,6 +764,7 @@ function printSummary(d, { options, report, prereq, signIn }) {
   out.header("Summary");
   if (report.installed.length) out.ok(`Installed: ${report.installed.join(", ")}`);
   if (report.updated.length) out.ok(`Updated (re-installed from upstream): ${report.updated.join(", ")}`);
+  if (report.switched.length) out.ok(`Switched source (old entry replaced): ${report.switched.join(", ")}`);
   for (const s of report.skipped) out.info(`Skipped: ${s.name} — ${s.why}`);
   for (const f of report.failed) out.fail(`Failed: ${f.name} — ${f.why}`);
   if (report.unverified.length) out.warn(`Unverified: ${report.unverified.join(", ")}`);

@@ -35,7 +35,10 @@ what you install. Prefer to look first? Download `install.js`, read it, and run 
    Skip tool installs with `--no-install-tools`.
 3. **Installs every plugin in upstream's manifest**, read at run time. `dataverse` is opt-in (`--include-dataverse`), as upstream.
 4. **Is safe to re-run.** Re-running installs each plugin again with `--local`, which Devin applies over the existing install
-   (one entry, no duplicate). The summary lists those as "updated".
+   (one entry, no duplicate). The summary lists those as "updated". Devin counts a GitHub install and a folder install
+   of the same plugin as different entries, so installing one over the other would add a duplicate. When a run's source
+   differs from the existing entry (for example `--ref` after a normal run, or back), the installer removes the old entry
+   with `--local` first and lists the plugin as "switched source".
 5. **Checks sign-in, read-only.** Reports whether `pac` and `az` are signed in, warns if they are different accounts,
    and prints the exact fix commands. It never signs in for you.
 6. **Warns about MCP servers that can't start** (see Known limitations), then prints a summary: installed / updated / skipped / failed,

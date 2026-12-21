@@ -263,10 +263,33 @@ test("--ref installs from a clone at that commit; the next unpinned run goes bac
   assert.deepEqual(Object.keys(s.local).sort(), ["alpha", "beta"]); // gamma did not exist at that commit
   assert.ok(s.local.alpha.includes(path.join("repos", "microsoft__power-platform-skills")), "installs from the clone folder");
   assert.equal(h.urls.length, 0, "pinned mode reads the clone, not GitHub");
+  h.lines.length = 0;
   assert.equal(await h.go(["--yes"]), 0, h.text());
   s = h.state();
   assert.ok("gamma" in s.local);
   assert.equal(s.local.alpha, "microsoft/power-platform-skills#plugins/alpha");
+  // A GitHub install over a folder install would be a second entry in Devin, so the old one is replaced first.
+  assert.match(h.text(), /came from a different source/);
+  assert.match(h.text(), /Switched source \(old entry replaced\): alpha, beta/);
+  assert.ok(s.calls.some((c) => c[1] === "remove" && c[2] === "alpha" && c.includes("--local")));
+  assert.ok(!s.calls.some((c) => c[1] === "remove" && c[2] === "gamma"), "a plugin that was not installed is not removed");
+});
+
+test("switching from a GitHub install to --ref replaces the old entry; a same-source re-run does not", { skip: win }, async (t) => {
+  const h = harness(t);
+  assert.equal(await h.go(["--yes"]), 0, h.text());
+  h.state().calls.length = 0;
+  h.lines.length = 0;
+  assert.equal(await h.go(["--yes"]), 0, h.text());
+  assert.ok(!h.state().calls.some((c) => c[1] === "remove"), "same source: plain update, no removal");
+  assert.doesNotMatch(h.text(), /Switched source/);
+  h.lines.length = 0;
+  assert.equal(await h.go(["--yes", "--upstream", h.upstream.url, "--ref", h.upstream.first]), 0, h.text());
+  assert.match(h.text(), /Switched source \(old entry replaced\): alpha, beta/);
+  assert.ok(h.state().local.alpha.includes("repos"));
+  h.lines.length = 0;
+  assert.equal(await h.go(["--yes", "--upstream", h.upstream.url, "--ref", h.upstream.first]), 0, h.text());
+  assert.doesNotMatch(h.text(), /Switched source/, "pinned re-run over a pinned install is a plain update");
 });
 
 test("--ref warns for branch names and abbreviated hashes, not for a full hash", { skip: win }, async (t) => {
