@@ -581,6 +581,21 @@ function installPlugins(d, devinFile, plans, options, report) {
     const removeLocal = () => {
       const rm = devin(["plugins", "remove", p.devinName, "--local"]);
       if (rm.ok) return true;
+      // Devin refuses a bare name when several installed plugins share it (e.g. one from git, one from a local folder).
+      const amb = /ambiguous[^\n]*re-run with one of:\s*([^\n]+)/i.exec(rm.output);
+      if (amb) {
+        const ids = amb[1].split(",").map((x) => x.trim()).filter(Boolean);
+        out.warn(`${p.name}: ${ids.length} installs share this name (${ids.join(", ")}); removing each from this machine so one fresh copy remains`);
+        let allOk = true;
+        for (const id of ids) {
+          const r2 = devin(["plugins", "remove", id, "--local"]);
+          if (!r2.ok) { allOk = false; out.fail(`${p.name}: could not remove ${id} with --local: ${first(r2.output)}`); }
+        }
+        if (allOk) return true;
+        out.info(`Check \`devin plugins list\`; an entry that --local cannot remove is synced to your account (remove it with: devin plugins remove <name>), then re-run.`);
+        report.failed.push({ name: p.name, why: "could not remove every existing install with --local" });
+        return false;
+      }
       out.fail(`${p.name}: could not remove the existing install with --local: ${first(rm.output)}`);
       out.info("This usually means it was installed WITHOUT --local, so it is synced to your Devin account and cloud sessions.");
       out.info(`Remove it with:  devin plugins remove ${p.devinName}   then re-run this installer.`);

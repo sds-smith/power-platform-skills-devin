@@ -191,7 +191,7 @@ function harness(t, extraEnv = {}) {
   fs.copyFileSync(path.join(__dirname, "fake-devin.js"), fake);
   fs.chmodSync(fake, 0o755);
   Object.assign(process.env, { FAKE_DEVIN_STATE: stateFile }, extraEnv);
-  t.after(() => { for (const k of ["FAKE_DEVIN_STATE", "FAKE_DEVIN_SIGNED_OUT", "FAKE_DEVIN_INPLACE_FAIL", "FAKE_DEVIN_FRESH_FAIL"]) delete process.env[k]; });
+  t.after(() => { for (const k of ["FAKE_DEVIN_STATE", "FAKE_DEVIN_SIGNED_OUT", "FAKE_DEVIN_INPLACE_FAIL", "FAKE_DEVIN_FRESH_FAIL", "FAKE_DEVIN_AMBIGUOUS"]) delete process.env[k]; });
   const lines = [];
   const urls = [];
   // GitHub stand-in: serves the working tree of the local upstream (its latest commit) for raw.githubusercontent.com URLs.
@@ -307,6 +307,19 @@ test("in-place update refused by Devin: removes with --local and installs fresh"
   const calls = h.state().calls;
   assert.equal(calls.filter((c) => c[1] === "remove" && c[2] === "alpha" && c.includes("--local")).length, 1);
   assert.equal(calls.filter((c) => c[1] === "remove" && c[2] === "beta").length, 0, "other plugins are not removed");
+  assert.ok("alpha" in h.state().local);
+});
+
+test("ambiguous name (two local installs): removes each qualified entry with --local and installs fresh", { skip: win }, async (t) => {
+  const h = harness(t, { FAKE_DEVIN_INPLACE_FAIL: "alpha", FAKE_DEVIN_AMBIGUOUS: "alpha" });
+  assert.equal(await h.go(["--yes"]), 0, h.text());
+  h.lines.length = 0;
+  assert.equal(await h.go(["--yes"]), 0, h.text());
+  assert.match(h.text(), /2 installs share this name/);
+  assert.doesNotMatch(h.text(), /WITHOUT --local/);
+  const rm = h.state().calls.filter((c) => c[1] === "remove" && c[2].includes("/"));
+  assert.equal(rm.length, 2);
+  assert.ok(rm.every((c) => c.includes("--local")));
   assert.ok("alpha" in h.state().local);
 });
 

@@ -37,6 +37,10 @@ if (args[0] === "plugins" && args[1] === "install") {
 }
 if (args[0] === "plugins" && args[1] === "remove") {
   const name = args[2];
+  if ((process.env.FAKE_DEVIN_AMBIGUOUS || "").split(",").includes(name) && state.local[name]) {
+    done(1, `Error: '${name}' is ambiguous — multiple installed plugins share that name; re-run with one of: repo#plugins/${name}, plugins/${name}`);
+  }
+  if (name.includes("/")) { delete state.local[name.split("/").pop()]; done(0, `Removed ${name}`); }
   if (args.includes("--local") && state.personal.includes(name)) done(1, "cannot remove a personal plugin with --local");
   delete state.local[name];
   done(0, `Removed ${name}`);
