@@ -25,6 +25,8 @@ const inst = require("../install.js");
   if (code !== 0) { console.error("::error::installer failed against upstream main"); process.exit(1); }
   if (!win) {
     const installed = Object.keys(JSON.parse(fs.readFileSync(stateFile, "utf8")).local);
+    const joined = lines.join("\n");
+    if (!/won't start in Devin/.test(joined) && process.env.EXPECT_MCP_WARNING) { console.error("::error::expected MCP warning missing"); process.exit(1); }
     if (installed.length < 5 || !installed.includes("dataverse")) { console.error(`::error::suspiciously few plugins: ${installed}`); process.exit(1); }
   }
   fs.rmSync(root, { recursive: true, force: true });

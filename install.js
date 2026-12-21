@@ -32,13 +32,14 @@ Installs the Power Platform plugins into Devin, on this machine only.
 
 Options:
   --include-dataverse   Also install the dataverse plugin (maintained in microsoft/Dataverse-skills)
-  --ref <ref>           Pin ${UPSTREAM_REPO} to a branch, tag or commit (default: upstream's default branch)
+  --ref <ref>           Pin ${UPSTREAM_REPO} to a branch, tag or commit (default: upstream's default branch).
+                        Devin has no pin syntax for git sources, so this keeps a local clone at that ref and installs from it.
   --yes, -y             Skip Devin's plugin trust prompt (required when piped from curl: there is no terminal to ask on)
-  --reinstall           Remove and re-install plugins that are already installed
+  --reinstall           Remove (with --local) and re-install plugins that are already installed
   --no-install-tools    Never install pac / az for me; only report what is missing
   --dry-run             Do not install tools or plugins (still refreshes the local clone)
-  --upstream <url>      Use another git URL/path for ${UPSTREAM_REPO} (forks, mirrors, tests)
-  --data-dir <path>     Where the plugin clones live (default: per-user data directory)
+  --upstream <git-url>  Use a fork/mirror of ${UPSTREAM_REPO} (implies a local clone, like --ref)
+  --data-dir <path>     Where clones live when --ref/--upstream is used (default: per-user data directory)
   -h, --help            Show this help`;
 
 // ── Output ────────────────────────────────────────────────────
@@ -176,6 +177,7 @@ function run(cmd, args = [], opts = {}) {
 
 const defaultDeps = () => ({
   run,
+  fetchText: (url) => httpsGet(url),
   which: (cmd) => resolveCommand(cmd),
   out: makeOut(),
   platform: process.platform,
@@ -279,7 +281,7 @@ function normalizeRepo(url) {
   let m = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/.exec(url);
   if (!m) m = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/.exec(url);
   if (!m) return null;
-  return { key: `${m[1]}__${m[2]}`, url: `https://github.com/${m[1]}/${m[2]}.git` };
+  return { key: `${m[1]}__${m[2]}`, slug: `${m[1]}/${m[2]}`, url: `https://github.com/${m[1]}/${m[2]}.git` };
 }
 
 /**
@@ -309,18 +311,6 @@ function resolveSource(entry) {
 function insideRoot(root, target) {
   const rel = path.relative(fs.realpathSync(root), fs.realpathSync(target));
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
-}
-
-function readPluginName(dir) {
-  for (const rel of MANIFEST_FILES) {
-    const file = path.join(dir, rel);
-    if (!fs.existsSync(file)) continue;
-    try {
-      const name = JSON.parse(fs.readFileSync(file, "utf8")).name;
-      return typeof name === "string" && name ? name : null;
-    } catch { return null; }
-  }
-  return undefined; // no manifest at all
 }
 
 // ── Local clones ──────────────────────────────────────────────
@@ -355,7 +345,8 @@ function checkPrerequisites(d, options) {
   else { out.warn(`Node.js ${process.version} — the plugins' MCP servers want Node 18+`); status.notes.push("Upgrade Node.js to 18 or later: https://nodejs.org"); }
 
   if (d.which("git")) out.ok("git");
-  else { out.fail("git not found — needed to fetch the plugins. Install it from https://git-scm.com and re-run."); status.gitMissing = true; }
+  else if (options.cloneMode) { out.fail("git not found — needed for --ref / --upstream. Install it from https://git-scm.com and re-run."); status.gitMissing = true; }
+  else out.info("git not found (only needed for --ref)");
 
   // .NET SDK
   if (d.which("dotnet")) {
@@ -469,11 +460,86 @@ function signInFixes(s) {
   return lines;
 }
 
+// ── Reading upstream over HTTPS ───────────────────────────────
+const MAX_BODY = 5 * 1024 * 1024;
+
+function httpsGet(url, redirects = 0) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(url); } catch { return reject(new Error("Invalid URL")); }
+    if (u.protocol !== "https:") return reject(new Error("Only HTTPS URLs are allowed"));
+    const req = require("https").get(u, { headers: { "User-Agent": "power-platform-skills-devin-installer" }, timeout: 20_000 }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume();
+        let next;
+        try { next = new URL(res.headers.location, u); } catch { return reject(new Error("Invalid redirect")); }
+        if (redirects >= 3 || next.origin !== u.origin || next.protocol !== "https:") return reject(new Error(`Refusing redirect to ${next.origin}`));
+        return resolve(httpsGet(next.href, redirects + 1));
+      }
+      if (res.statusCode !== 200) { res.resume(); return reject(new Error(`HTTP ${res.statusCode} from ${u.href}`)); }
+      let size = 0; const chunks = [];
+      res.on("data", (c) => { size += c.length; if (size > MAX_BODY) req.destroy(new Error("Response too large")); else chunks.push(c); });
+      res.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    });
+    req.on("timeout", () => req.destroy(new Error(`Timed out fetching ${u.href}`)));
+    req.on("error", reject);
+  });
+}
+
+const rawUrl = (slug, ref, rel) => `https://raw.githubusercontent.com/${slug}/${ref || "HEAD"}/${rel.replace(/\\/g, "/")}`;
+
+async function fetchMarketplace(d, ref) {
+  const errors = [];
+  for (const rel of MARKETPLACE_FILES) {
+    try { return parseMarketplaceManifest(await d.fetchText(rawUrl(UPSTREAM_REPO, ref, rel))); }
+    catch (e) { errors.push(`${rel.replace(/\\/g, "/")}: ${e.message}`); }
+  }
+  throw new Error(`Could not read upstream's marketplace manifest (${errors.join("; ")})`);
+}
+
+/** Text of a file inside a plugin folder, from the clone or from GitHub; null if unavailable. */
+async function readPluginFile(d, plan, rel) {
+  try {
+    if (plan.cloneDir) return fs.readFileSync(path.join(plan.cloneDir, rel), "utf8");
+    return await d.fetchText(rawUrl(plan.slug, plan.ref, `${plan.subdir === "." ? "" : plan.subdir + "/"}${rel}`));
+  } catch { return null; }
+}
+
+async function readPluginName(d, plan) {
+  for (const rel of MANIFEST_FILES) {
+    const text = await readPluginFile(d, plan, rel);
+    if (text === null) continue;
+    try { const n = JSON.parse(text).name; if (typeof n === "string" && n) return n; } catch { /* try next */ }
+  }
+  return null;
+}
+
+/**
+ * MCP servers whose launcher reads PLUGIN_ROOT / CLAUDE_PLUGIN_ROOT from the environment without being handed
+ * ${CLAUDE_PLUGIN_ROOT} as an argument. Devin (observed) expands the placeholder but does not set those variables,
+ * so such servers cannot find their own plugin folder.
+ */
+function envDependentServers(mcpText) {
+  let cfg;
+  try { cfg = JSON.parse(mcpText); } catch { return []; }
+  const servers = cfg && typeof cfg === "object" ? (cfg.mcpServers || cfg) : {};
+  const names = [];
+  for (const [name, srv] of Object.entries(servers)) {
+    if (!srv || typeof srv !== "object" || Array.isArray(srv)) continue;
+    const text = JSON.stringify([srv.command, srv.args]);
+    if (/process\.env\.(?:CLAUDE_)?PLUGIN_ROOT/.test(text) && !/\$\{(?:CLAUDE_)?PLUGIN_ROOT\}/.test(text)) names.push(name);
+  }
+  return names;
+}
+
 // ── Plugin installation ───────────────────────────────────────
 function listedPlugins(output) {
   // `devin plugins list` has no documented machine-readable form; match names as whole tokens.
   return (name) => new RegExp(`(^|[^A-Za-z0-9._-])${name.replace(/[.]/g, "\\.")}([^A-Za-z0-9._-]|$)`, "m").test(output);
 }
+
+/** What we hand to `devin plugins install --local`: a clone folder (pinned mode) or `owner/repo#path`. */
+const installSource = (p) => p.cloneDir || `${p.slug}${p.subdir === "." ? "" : "#" + p.subdir}`;
 
 function installPlugins(d, devinFile, plans, options, report) {
   const { out } = d;
@@ -491,13 +557,8 @@ function installPlugins(d, devinFile, plans, options, report) {
   for (const p of plans) {
     if (p.error) { out.fail(`${p.name}: ${p.error}`); report.failed.push({ name: p.name, why: p.error }); continue; }
     const listed = isListed(p.devinName);
-    if (listed && !options.reinstall) {
-      out.ok(`${p.name} already installed${p.updatedTo ? ` (linked — now at ${p.updatedTo})` : ""}`);
-      report.already.push(p.name);
-      continue;
-    }
-    if (options.dryRun) { out.info(`[dry run] would install ${p.name} from ${p.dir}`); report.skipped.push({ name: p.name, why: "dry run" }); continue; }
-    if (listed) {
+    if (options.dryRun) { out.info(`[dry run] would ${listed ? "update" : "install"} ${p.name} from ${installSource(p)}`); report.skipped.push({ name: p.name, why: "dry run" }); continue; }
+    if (listed && options.reinstall) {
       const rm = devin(["plugins", "remove", p.devinName, "--local"]);
       if (!rm.ok) {
         out.fail(`${p.name}: could not remove the existing install with --local: ${rm.output.split("\n")[0]}`);
@@ -507,20 +568,22 @@ function installPlugins(d, devinFile, plans, options, report) {
         continue;
       }
     }
-    out.info(`Installing ${p.name}...`);
-    const args = ["plugins", "install", "--local", p.dir, ...(options.yes ? ["--yes"] : [])];
-    const r = devin(args, { inherit: interactive });
-    if (r.ok) { out.ok(`${p.name} installed (this machine only)`); report.installed.push(p.name); }
-    else if (/already/i.test(r.output)) { out.ok(`${p.name} already installed`); report.already.push(p.name); }
-    else { out.fail(`${p.name}: ${r.output.split("\n")[0]}`); report.failed.push({ name: p.name, why: r.output.split("\n")[0] }); }
+    out.info(`${listed && !options.reinstall ? "Updating" : "Installing"} ${p.name}...`);
+    // Re-installing over an existing install was observed to leave a single entry, so a re-run is also the update path.
+    const r = devin(["plugins", "install", "--local", installSource(p), ...(options.yes ? ["--yes"] : [])], { inherit: interactive });
+    if (r.ok) {
+      out.ok(`${p.name} ${listed && !options.reinstall ? "updated" : "installed"} (this machine only)`);
+      (listed && !options.reinstall ? report.updated : report.installed).push(p.name);
+    } else { out.fail(`${p.name}: ${r.output.split("\n")[0]}`); report.failed.push({ name: p.name, why: r.output.split("\n")[0] }); }
   }
 
+  if (options.dryRun) return;
   const after = devin(["plugins", "list"]);
   if (after.ok) {
     const seen = listedPlugins(after.output);
-    const missing = plans.filter((p) => !p.error && !options.dryRun && !seen(p.devinName)).map((p) => p.name);
+    const missing = plans.filter((p) => !p.error && !report.failed.some((f) => f.name === p.name) && !seen(p.devinName)).map((p) => p.name);
     if (missing.length) { out.warn(`Not visible in \`devin plugins list\` afterwards: ${missing.join(", ")}`); report.unverified.push(...missing); }
-    else if (!options.dryRun) out.ok("Verified with `devin plugins list`");
+    else out.ok("Verified with `devin plugins list`");
   }
 }
 
@@ -530,6 +593,7 @@ async function main(argv = process.argv.slice(2), deps = {}) {
   const { out } = d;
   const options = parseArgs(argv);
   if (options.help) { out.raw(USAGE); return 0; }
+  options.cloneMode = Boolean(options.ref || options.upstream);
 
   out.raw("");
   out.raw(bold("Power Platform Skills for Devin — installer"));
@@ -551,48 +615,56 @@ async function main(argv = process.argv.slice(2), deps = {}) {
   const prereq = checkPrerequisites(d, options);
   if (prereq.gitMissing) return 1;
 
-  out.header("Fetching plugins from upstream");
+  out.header("Reading upstream");
   const dataDir = options.dataDir ? path.resolve(options.dataDir) : defaultDataDir(d);
   const upstreamUrl = options.upstream || `https://github.com/${UPSTREAM_REPO}.git`;
-  const repoDir = (key) => path.join(dataDir, "repos", key);
-  const synced = new Map(); // key -> { dir, rev }
+  const synced = new Map(); // `${key}@${ref}` -> { dir, rev }
   const sync = (key, url, ref) => {
     const id = `${key}@${ref || "default"}`;
-    if (!synced.has(id)) {
-      const dir = repoDir(key);
-      synced.set(id, { dir, rev: syncRepo(d, { url, ref, dir }) });
-    }
+    if (!synced.has(id)) { const dir = path.join(dataDir, "repos", key); synced.set(id, { dir, rev: syncRepo(d, { url, ref, dir }) }); }
     return synced.get(id);
   };
 
-  let upstream, manifest;
+  let upstream = null, manifest;
   try {
-    upstream = sync("microsoft__power-platform-skills", upstreamUrl, options.ref);
-    manifest = readMarketplace(upstream.dir);
+    if (options.cloneMode) {
+      upstream = sync("microsoft__power-platform-skills", upstreamUrl, options.ref);
+      manifest = readMarketplace(upstream.dir);
+      out.ok(`${UPSTREAM_REPO} @ ${options.ref || "default branch"} (${upstream.rev}) — local clone, installed from folder`);
+    } else {
+      manifest = await fetchMarketplace(d, null);
+      out.ok(`${UPSTREAM_REPO} (default branch) — installed straight from GitHub`);
+    }
   } catch (e) { out.fail(e.message); return 1; }
-  out.ok(`${UPSTREAM_REPO} @ ${options.ref || "default branch"} (${upstream.rev})`);
 
   const { selected, skipped } = selectPlugins(manifest.plugins.map((p) => p.name), options.includedOptIn);
   for (const p of skipped) out.info(`Skipping ${p} (pass ${OPT_IN_PLUGINS[p]} to install it)`);
   for (const p of options.includedOptIn) if (!selected.includes(p)) out.warn(`${OPT_IN_PLUGINS[p]} was passed, but ${p} is not in the marketplace`);
 
   const plans = [];
+  const mcpWarnings = [];
   for (const name of selected) {
     const entry = manifest.plugins.find((p) => p.name === name);
     const src = resolveSource(entry);
     if (src.error) { plans.push({ name, error: src.error }); continue; }
+    const plan = { name, subdir: src.subdir, slug: src.repo === "upstream" ? UPSTREAM_REPO : src.repo.slug, ref: src.ref || null };
     try {
-      const checkout = src.repo === "upstream" ? upstream : sync(src.repo.key, src.repo.url, src.ref);
-      const dir = path.resolve(checkout.dir, src.subdir);
-      if (!fs.existsSync(dir) || !insideRoot(checkout.dir, dir)) { plans.push({ name, error: `plugin folder '${src.subdir}' not found in checkout` }); continue; }
-      const devinName = readPluginName(dir);
-      if (devinName === undefined) { plans.push({ name, error: "no plugin manifest (.claude-plugin/plugin.json) found" }); continue; }
-      plans.push({ name, dir, devinName: devinName || name, updatedTo: checkout.rev });
+      // Pinned (or manifest-pinned) plugins are installed from a clone at that ref; everything else straight from GitHub.
+      if (src.repo === "upstream" ? options.cloneMode : Boolean(src.ref)) {
+        const checkout = src.repo === "upstream" ? upstream : sync(src.repo.key, src.repo.url, src.ref);
+        const dir = path.resolve(checkout.dir, src.subdir);
+        if (!fs.existsSync(dir) || !insideRoot(checkout.dir, dir)) { plans.push({ name, error: `plugin folder '${src.subdir}' not found in checkout` }); continue; }
+        plan.cloneDir = dir;
+      }
+      plan.devinName = (await readPluginName(d, plan)) || name;
+      const mcp = await readPluginFile(d, plan, ".mcp.json");
+      if (mcp) { const bad = envDependentServers(mcp); if (bad.length) mcpWarnings.push({ plugin: name, servers: bad }); }
+      plans.push(plan);
     } catch (e) { plans.push({ name, error: e.message }); }
   }
   out.info(`Plugins: ${plans.map((p) => p.name).join(", ") || "(none)"}`);
 
-  const report = { installed: [], already: [], skipped: skipped.map((name) => ({ name, why: `opt-in (${OPT_IN_PLUGINS[name]})` })), failed: [], unverified: [] };
+  const report = { installed: [], updated: [], skipped: skipped.map((name) => ({ name, why: `opt-in (${OPT_IN_PLUGINS[name]})` })), failed: [], unverified: [], mcpWarnings };
   out.header("Installing into Devin (this machine only)");
   installPlugins(d, devin.file, plans, options, report);
 
@@ -603,14 +675,24 @@ async function main(argv = process.argv.slice(2), deps = {}) {
   return report.failed.length ? 1 : 0;
 }
 
-function printSummary(d, { options, report, prereq, signIn, devin }) {
+function printSummary(d, { options, report, prereq, signIn }) {
   const { out } = d;
   out.header("Summary");
   if (report.installed.length) out.ok(`Installed: ${report.installed.join(", ")}`);
-  if (report.already.length) out.ok(`Already installed (content refreshed from upstream): ${report.already.join(", ")}`);
+  if (report.updated.length) out.ok(`Updated (re-installed from upstream): ${report.updated.join(", ")}`);
   for (const s of report.skipped) out.info(`Skipped: ${s.name} — ${s.why}`);
   for (const f of report.failed) out.fail(`Failed: ${f.name} — ${f.why}`);
   if (report.unverified.length) out.warn(`Unverified: ${report.unverified.join(", ")}`);
+
+  const failedNames = new Set(report.failed.map((f) => f.name));
+  const mcp = report.mcpWarnings.filter((w) => !failedNames.has(w.plugin));
+  if (mcp.length) {
+    out.header("Known issue: some MCP servers won't start in Devin");
+    out.info("These plugins' MCP launchers read PLUGIN_ROOT / CLAUDE_PLUGIN_ROOT from the environment. Devin does not set them");
+    out.info("(it only expands ${CLAUDE_PLUGIN_ROOT} written in a config), so these servers will show a connection error:");
+    for (const w of mcp) out.info(`  • ${w.plugin}: ${w.servers.join(", ")}`);
+    out.info("Their skills still load. The fix has to come from upstream (pass ${CLAUDE_PLUGIN_ROOT} as an argument) or from Devin.");
+  }
 
   const todo = [];
   if (!prereq.pac) todo.push("Install the Power Platform CLI: https://aka.ms/PowerPlatformCLI");
@@ -619,7 +701,7 @@ function printSummary(d, { options, report, prereq, signIn, devin }) {
   const fixes = signInFixes(signIn);
   if (fixes.length) { todo.push("Sign in (this installer never does it for you):"); fixes.forEach((f) => todo.push(`    ${f}`)); }
   todo.push("Start a NEW Devin session (or restart Devin Desktop), then check Customize → Plugins.");
-  todo.push("If sign-in or an MCP server fails inside Devin, check Devin's sandbox / permission settings: they may block the");
+  todo.push("If sign-in fails inside Devin, check Devin's sandbox / permission settings: they may block the");
   todo.push("    credential caches (~/.azure, pac's auth cache) or Microsoft sign-in endpoints (login.microsoftonline.com, *.dynamics.com).");
   todo.push("    This installer did not change any Devin setting.");
 
@@ -644,4 +726,5 @@ module.exports = {
   parseArgs, selectPlugins, isValidPluginName, parseMarketplaceManifest, readMarketplace, resolveSource,
   normalizeRepo, parsePacAuthList, sameIdentity, signInFixes, checkSignIn, findDevin, devinCliCandidates,
   defaultDataDir, syncRepo, listedPlugins, resolveCommand, run, main, makeOut, OPT_IN_PLUGINS,
+  envDependentServers, fetchMarketplace, rawUrl, installSource,
 };

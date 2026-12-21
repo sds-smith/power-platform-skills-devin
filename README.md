@@ -21,7 +21,7 @@ Windows (PowerShell):
 irm https://raw.githubusercontent.com/sds-smith/power-platform-skills-devin/main/install.js | node - --yes
 ```
 
-Needs Node 18+, git and the Devin CLI signed in (`devin auth login`). `--yes` accepts Devin's plugin trust prompt,
+Needs Node 18+ and the Devin CLI signed in (`devin auth login`). git is only needed for `--ref`. `--yes` accepts Devin's plugin trust prompt,
 which cannot be shown when the script is piped. These plugins run code on your machine (MCP servers, hooks), so read
 what you install. Prefer to look first? Download `install.js`, read it, and run `node install.js` (you then get Devin's own prompt).
 
@@ -34,37 +34,42 @@ what you install. Prefer to look first? Download `install.js`, read it, and run 
    (`dotnet tool install --global Microsoft.PowerApps.CLI.Tool`) and, on Windows (winget) / macOS (Homebrew), `az`. Anything else gets manual steps.
    Skip tool installs with `--no-install-tools`.
 3. **Installs every plugin in upstream's manifest**, read at run time. `dataverse` is opt-in (`--include-dataverse`), as upstream.
-4. **Is safe to re-run.** Installed plugins are linked to the local checkout, so a re-run refreshes their content;
-   it reports "already installed" rather than failing or duplicating.
+4. **Is safe to re-run.** Re-running installs each plugin again with `--local`, which Devin applies over the existing install
+   (one entry, no duplicate). The summary lists those as "updated".
 5. **Checks sign-in, read-only.** Reports whether `pac` and `az` are signed in, warns if they are different accounts,
    and prints the exact fix commands. It never signs in for you.
-6. **Prints a summary:** installed / skipped / failed, what still needs you, and a reminder to use a developer environment.
+6. **Warns about MCP servers that can't start** (see Known limitations), then prints a summary: installed / updated / skipped / failed,
+   what still needs you, and a reminder to use a developer environment.
 
 ### How "local only" works
 
 `devin plugins install` normally records the plugin in your Devin account so it follows you to other machines and
-cloud sessions. These plugins can't work there (local MCP servers, your `pac`/`az` sign-ins), so the installer keeps its
-own clones of the upstream repos in a per-user data folder and installs from them with `devin plugins install --local <folder>`.
-Updating = `git fetch` + re-run.
+cloud sessions. These plugins can't work there (local MCP servers, your `pac`/`az` sign-ins), so every install passes `--local`:
 
-| OS | Clones live in |
-|---|---|
-| Linux | `${XDG_DATA_HOME:-~/.local/share}/power-platform-skills-devin` |
-| macOS | `~/Library/Application Support/power-platform-skills-devin` |
-| Windows | `%LOCALAPPDATA%\power-platform-skills-devin` |
+```sh
+devin plugins install --local microsoft/power-platform-skills#plugins/pcf --yes
+```
+
+`owner/repo#path` is Devin's shorthand for a GitHub repo plus a plugin folder inside it, so the plugins come straight from
+Microsoft's repo; nothing is copied or maintained here. The manifest listing the plugins is read from GitHub each run.
+
+**Pinning.** Devin's CLI has no way to pin a git source to a ref. With `--ref <ref>` (or `--upstream`), the installer keeps a clone of
+the repo at that ref in a per-user folder and installs from that folder instead (Linux `${XDG_DATA_HOME:-~/.local/share}/power-platform-skills-devin`,
+macOS `~/Library/Application Support/power-platform-skills-devin`, Windows `%LOCALAPPDATA%\power-platform-skills-devin`).
+A later run without `--ref` goes back to installing straight from GitHub.
 
 ## Flags
 
 | Flag | Meaning |
 |---|---|
 | `--include-dataverse` | Also install `dataverse` (from `microsoft/Dataverse-skills`) |
-| `--ref <ref>` | Pin `microsoft/power-platform-skills` to a branch, tag or commit. Default: upstream's default branch. Re-running without it moves back to tracking. |
+| `--ref <ref>` | Pin `microsoft/power-platform-skills` to a branch, tag or commit via a local clone (needs git). Default: upstream's default branch. |
 | `--yes`, `-y` | Accept Devin's trust prompt (required when piped) |
-| `--reinstall` | Remove and re-install plugins that are already installed |
+| `--reinstall` | Remove (`--local`) then re-install plugins that are already installed. Also detects plugins that were installed account-wide. |
 | `--no-install-tools` | Don't install `pac`/`az`; only report |
 | `--dry-run` | Don't install tools or plugins (the local clone is still refreshed) |
-| `--upstream <url>` | Use a fork/mirror of the upstream repo |
-| `--data-dir <path>` | Where clones are kept |
+| `--upstream <git-url>` | Use a fork/mirror of the upstream repo (implies a local clone, like `--ref`) |
+| `--data-dir <path>` | Where clones are kept when `--ref`/`--upstream` is used |
 
 Exit code is 1 if any plugin failed or Devin was not found.
 
@@ -77,7 +82,7 @@ Upstream's own installer supports Claude Code and GitHub Copilot CLI; this one o
 
 ## Side effects, stated plainly
 
-It installs plugins into Devin, may install `pac`/`az`, and writes clones to the data folder above. It does **not** change
+It installs plugins into Devin and may install `pac`/`az`. It writes to the data folder above only when you use `--ref`/`--upstream`. It does **not** change
 Devin settings, permissions or sandbox configuration, and never handles, stores or asks for credentials.
 
 ## Troubleshooting
@@ -86,6 +91,7 @@ Devin settings, permissions or sandbox configuration, and never handles, stores 
 - **`devin plugins list` fails** – run `devin auth login`. Enterprise admins can also disable CLI plugins.
 - **"existing install is not local-only"** – the plugin was installed earlier without `--local` (e.g. from Devin's UI), so it syncs to your
   account. `devin plugins remove <name>`, then re-run.
+- **An MCP server shows a connection error** – see the first limitation above; `devin mcp list` shows what Devin launches.
 - **Plugins not in Customize → Plugins** – start a new session / restart Desktop (manifest changes apply to the next session).
 - **`pac`/`az` can't sign in or can't see their tokens from inside Devin** – check Devin's sandbox / permission settings. They may block
   the credential caches (`~/.azure`, pac's auth cache) or `login.microsoftonline.com` / `*.dynamics.com`. Sign in from a normal terminal first.
@@ -95,20 +101,24 @@ Devin settings, permissions or sandbox configuration, and never handles, stores 
 ## Known limitations
 
 - **Local only.** No cloud sessions, by design.
-- **Unverified against a real Devin** (written from Devin's docs; tests use a stand-in `devin`): that `--local` installs show up in Desktop's
-  Customize → Plugins; what re-running `install` does for an installed plugin (so the installer avoids it); and whether Devin sets
-  `PLUGIN_ROOT`/`CLAUDE_PLUGIN_ROOT` in the environment of MCP servers. Several upstream launchers (power-pages, model-apps,
-  power-automate, process-intelligence) read it from the environment, while Devin's docs only promise `${CLAUDE_PLUGIN_ROOT}` expansion inside server configs.
-  If those MCP servers fail to start, that is the first thing to check.
-- Devin's trust prompt is skipped by `--yes`; `devin plugins list` has no documented machine-readable output, so verification is text matching.
-- `--ref` pins only the main upstream repo; `dataverse` follows its own repo's default branch (unless upstream's manifest names a ref).
+- **Four plugins' MCP servers don't start in Devin** (confirmed by test on a real install, December 2026):
+  `power-pages` and `model-apps` (`playwright`), `power-automate` (`flowagent`) and `process-intelligence`.
+  Their launchers read `PLUGIN_ROOT` / `CLAUDE_PLUGIN_ROOT` from the process environment. Devin expands `${CLAUDE_PLUGIN_ROOT}` written in
+  a server config but did not set either variable for these servers (also not with a `.devin-plugin/plugin.json` manifest, despite its docs).
+  The skills still load; the installer lists the affected servers each run. The fix belongs upstream (pass `"${CLAUDE_PLUGIN_ROOT}"` as an argument) or in Devin.
+  See [docs/upstream-issue.md](docs/upstream-issue.md). The installer does not work around this: that would mean editing upstream's files or your Devin configuration.
+- **Not verified on a real Devin:** the `--ref` clone path, and what `--reinstall` does for a plugin that was installed account-wide.
+  Verified by hand: `--local` installs from a folder and from `owner/repo#path` appear in Devin Local and not in cloud sessions, and installing over an existing install leaves one entry.
+- `devin plugins list` has no documented machine-readable output, so verification is text matching.
+- `dataverse` is not pinned by `--ref` (it lives in another repo) unless upstream's manifest names a ref for it.
 - Linux: `az` must be installed manually. `pac` is not auto-updated (unlike upstream's installer).
+- The Power Platform Tools VS Code extension does not replace `pac`/`az` here: its `pac` is only on PATH inside its own terminal, and it doesn't sign in `az`.
 - Skills that use Claude-only features may behave differently in Devin.
 
 ## Development
 
 ```sh
-npm test                    # unit + integration tests (stand-in devin, local git upstream)
+npm test                    # unit + integration tests (stand-in devin and GitHub, local git upstream)
 node test/upstream-check.js # run against real upstream main (network)
 ```
 

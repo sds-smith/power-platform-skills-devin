@@ -23,9 +23,12 @@ if (args[0] === "plugins" && args[1] === "install") {
   const dir = args[args.indexOf("--local") + 1];
   if (!args.includes("--local")) done(1, "fake: tests only expect --local installs");
   if (!args.includes("--yes")) done(1, "fake: trust prompt needs --yes without a terminal");
-  const manifest = JSON.parse(fs.readFileSync(path.join(dir, ".claude-plugin", "plugin.json"), "utf8"));
-  state.local[manifest.name] = dir;
-  done(0, `Installed ${manifest.name}`);
+  // A folder (pinned mode) or `owner/repo#path` (default mode); the fake names git sources after the last path segment.
+  const name = fs.existsSync(dir) ? JSON.parse(fs.readFileSync(path.join(dir, ".claude-plugin", "plugin.json"), "utf8")).name
+    : path.posix.basename(dir.split("#")[1] || "");
+  if (!name) done(1, `fake: cannot install ${dir}`);
+  state.local[name] = dir;
+  done(0, `Installed ${name}`);
 }
 if (args[0] === "plugins" && args[1] === "remove") {
   const name = args[2];

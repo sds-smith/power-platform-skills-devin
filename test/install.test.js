@@ -126,8 +126,27 @@ test("defaultDataDir per platform", () => {
   assert.equal(inst.defaultDataDir({ platform: "linux", env: { XDG_DATA_HOME: "/x" }, home: "/h" }), path.join("/x", "power-platform-skills-devin"));
 });
 
-// ── Integration against a local git "upstream" and a fake devin ─
+test("envDependentServers flags launchers that read the env var without the placeholder", () => {
+  const bad = JSON.stringify({ mcpServers: {
+    pw: { command: "node", args: ["-e", "const r=process.env.PLUGIN_ROOT||process.env.CLAUDE_PLUGIN_ROOT;"] },
+    ok1: { command: "node", args: ["-e", "const r=process.env.CLAUDE_PLUGIN_ROOT||process.argv[1]", "${CLAUDE_PLUGIN_ROOT}"] },
+    hosted: { type: "http", url: "https://learn.microsoft.com/api/mcp" },
+    dnx: { command: "dnx", args: ["Some.Package", "--yes"] },
+  } });
+  assert.deepEqual(inst.envDependentServers(bad), ["pw"]);
+  assert.deepEqual(inst.envDependentServers("not json"), []);
+});
+
+test("installSource: git form vs clone folder", () => {
+  assert.equal(inst.installSource({ slug: "microsoft/power-platform-skills", subdir: "plugins/pcf" }), "microsoft/power-platform-skills#plugins/pcf");
+  assert.equal(inst.installSource({ cloneDir: "/c/x" }), "/c/x");
+  assert.equal(inst.rawUrl("a/b", null, ".claude-plugin\\marketplace.json"), "https://raw.githubusercontent.com/a/b/HEAD/.claude-plugin/marketplace.json");
+});
+
+// ── Integration against a local git "upstream", a GitHub stand-in and a fake devin ─
 const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args], { cwd, stdio: "pipe" }).toString().trim();
+
+const MCP_NEEDS_ENV = JSON.stringify({ mcpServers: { playwright: { command: "node", args: ["-e", "const r=process.env.PLUGIN_ROOT||process.env.CLAUDE_PLUGIN_ROOT;"] } } });
 
 function makeUpstream(root) {
   const up = path.join(root, "upstream");
@@ -139,20 +158,21 @@ function makeUpstream(root) {
     fs.writeFileSync(path.join(dir, "plugin.json"), JSON.stringify({ name, version }));
   };
   add("alpha", "1"); add("beta", "1");
+  fs.writeFileSync(path.join(up, "plugins", "alpha", ".mcp.json"), MCP_NEEDS_ENV);
   fs.mkdirSync(path.join(up, ".claude-plugin"));
   const market = (extra = []) => JSON.stringify({
     name: "power-platform-skills",
     plugins: [{ name: "alpha", source: "./plugins/alpha" }, { name: "beta", source: "./plugins/beta" },
-      { name: "dataverse", source: { source: "git-subdir", url: "microsoft/Dataverse-skills", path: ".github/plugins/dataverse" } }, ...extra],
+      { name: "dataverse", source: { source: "github", repo: "microsoft/Dataverse-skills", path: ".github/plugins/dataverse" } }, ...extra],
   });
   fs.writeFileSync(path.join(up, ".claude-plugin", "marketplace.json"), market());
   git(up, "add", "-A"); git(up, "commit", "-qm", "one");
   const first = git(up, "rev-parse", "HEAD");
-  // New upstream plugin appears in a later commit; it must be picked up at run time.
+  // A new upstream plugin appears in a later commit; it must be picked up at run time.
   add("gamma", "1");
   fs.writeFileSync(path.join(up, ".claude-plugin", "marketplace.json"), market([{ name: "gamma", source: "./plugins/gamma" }]));
   git(up, "add", "-A"); git(up, "commit", "-qm", "two");
-  return { url: `file://${up}`, first };
+  return { dir: up, url: `file://${up}`, first };
 }
 
 function harness(t, extraEnv = {}) {
@@ -166,31 +186,54 @@ function harness(t, extraEnv = {}) {
   Object.assign(process.env, { FAKE_DEVIN_STATE: stateFile }, extraEnv);
   t.after(() => { delete process.env.FAKE_DEVIN_STATE; delete process.env.FAKE_DEVIN_SIGNED_OUT; });
   const lines = [];
+  const urls = [];
+  // GitHub stand-in: serves the working tree of the local upstream (its latest commit) for raw.githubusercontent.com URLs.
+  const fetchText = async (url) => {
+    urls.push(url);
+    const m = /^https:\/\/raw\.githubusercontent\.com\/microsoft\/power-platform-skills\/[^/]+\/(.+)$/.exec(url);
+    const file = m && path.join(upstream.dir, m[1]);
+    if (!file || !fs.existsSync(file)) throw new Error(`HTTP 404 from ${url}`);
+    return fs.readFileSync(file, "utf8");
+  };
+  const dataDir = path.join(root, "data");
   const go = (args, deps = {}) => inst.main(
-    ["--upstream", upstream.url, "--data-dir", path.join(root, "data"), "--no-install-tools", ...args],
-    { out: inst.makeOut((s) => lines.push(s)), isTTY: false, home: root,
+    ["--data-dir", dataDir, "--no-install-tools", ...args],
+    { out: inst.makeOut((s) => lines.push(s)), isTTY: false, home: root, fetchText,
       which: (c) => (c === "devin" ? fake : c === "git" ? inst.resolveCommand("git") : null), ...deps });
   const state = () => JSON.parse(fs.readFileSync(stateFile, "utf8"));
-  return { root, upstream, lines, go, state, text: () => lines.join("\n"), stateFile };
+  return { root, dataDir, upstream, lines, urls, go, state, text: () => lines.join("\n"), stateFile };
 }
 
-test("install: picks up every manifest plugin, skips dataverse, stays --local", { skip: win }, async (t) => {
+test("default install: straight from GitHub, no clone, --local, dataverse opt-in", { skip: win }, async (t) => {
   const h = harness(t);
   assert.equal(await h.go(["--yes"]), 0, h.text());
   const s = h.state();
   assert.deepEqual(Object.keys(s.local).sort(), ["alpha", "beta", "gamma"]);
+  assert.equal(s.local.alpha, "microsoft/power-platform-skills#plugins/alpha");
   assert.deepEqual(s.personal, []);
   const installs = s.calls.filter((c) => c[1] === "install");
   assert.ok(installs.length === 3 && installs.every((c) => c.includes("--local") && c.includes("--yes")));
+  assert.ok(!fs.existsSync(h.dataDir), "no clone should be made in default mode");
   assert.match(h.text(), /Skipping dataverse/);
+  assert.equal(await h.go(["--yes", "--include-dataverse", "--dry-run"]), 0);
+  assert.match(h.text(), /microsoft\/Dataverse-skills#\.github\/plugins\/dataverse/);
 });
 
-test("re-run is safe: second run reports already installed, no duplicate installs", { skip: win }, async (t) => {
+test("warns which MCP servers cannot start (env var not set by Devin)", { skip: win }, async (t) => {
+  const h = harness(t);
+  assert.equal(await h.go(["--yes"]), 0, h.text());
+  assert.match(h.text(), /won't start in Devin/);
+  assert.match(h.text(), /alpha: playwright/);
+  assert.doesNotMatch(h.text(), /beta: /);
+});
+
+test("re-run updates in place: no duplicates, reported as updated", { skip: win }, async (t) => {
   const h = harness(t);
   assert.equal(await h.go(["--yes"]), 0);
+  h.lines.length = 0;
   assert.equal(await h.go(["--yes"]), 0, h.text());
-  assert.equal(h.state().calls.filter((c) => c[1] === "install").length, 3);
-  assert.match(h.text(), /already installed/);
+  assert.deepEqual(Object.keys(h.state().local).sort(), ["alpha", "beta", "gamma"]);
+  assert.match(h.text(), /Updated \(re-installed from upstream\): alpha, beta, gamma/);
 });
 
 test("--reinstall removes with --local then installs again", { skip: win }, async (t) => {
@@ -202,12 +245,17 @@ test("--reinstall removes with --local then installs again", { skip: win }, asyn
   assert.equal(calls.filter((c) => c[1] === "install").length, 6);
 });
 
-test("--ref pins to an older commit; a later unpinned run tracks upstream again", { skip: win }, async (t) => {
+test("--ref installs from a clone at that commit; the next unpinned run goes back to GitHub", { skip: win }, async (t) => {
   const h = harness(t);
-  assert.equal(await h.go(["--yes", "--ref", h.upstream.first]), 0, h.text());
-  assert.deepEqual(Object.keys(h.state().local).sort(), ["alpha", "beta"]); // gamma did not exist yet
+  assert.equal(await h.go(["--yes", "--upstream", h.upstream.url, "--ref", h.upstream.first]), 0, h.text());
+  let s = h.state();
+  assert.deepEqual(Object.keys(s.local).sort(), ["alpha", "beta"]); // gamma did not exist at that commit
+  assert.ok(s.local.alpha.includes(path.join("repos", "microsoft__power-platform-skills")), "installs from the clone folder");
+  assert.equal(h.urls.length, 0, "pinned mode reads the clone, not GitHub");
   assert.equal(await h.go(["--yes"]), 0, h.text());
-  assert.ok("gamma" in h.state().local);
+  s = h.state();
+  assert.ok("gamma" in s.local);
+  assert.equal(s.local.alpha, "microsoft/power-platform-skills#plugins/alpha");
 });
 
 test("a plugin already synced to the account is reported, not silently kept", { skip: win }, async (t) => {
@@ -216,6 +264,13 @@ test("a plugin already synced to the account is reported, not silently kept", { 
   assert.equal(await h.go(["--yes", "--reinstall"]), 1);
   assert.match(h.text(), /synced to your Devin account/);
   assert.ok("beta" in h.state().local);
+});
+
+test("unreachable upstream manifest: clear failure, nothing installed", { skip: win }, async (t) => {
+  const h = harness(t);
+  assert.equal(await h.go(["--yes"], { fetchText: async (u) => { throw new Error(`HTTP 503 from ${u}`); } }), 1);
+  assert.match(h.text(), /Could not read upstream's marketplace manifest/);
+  assert.ok(!fs.existsSync(h.stateFile) || h.state().calls.every((c) => c[0] === "--version"));
 });
 
 test("piped without --yes: refuses rather than skipping the trust prompt", { skip: win }, async (t) => {
