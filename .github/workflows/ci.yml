@@ -9,6 +9,11 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         node: [18, 22]
+        exclude:
+          # GitHub's macOS arm64 runners were not available (capacity errors) for this combination.
+          # macOS is still covered on Node 18, and Node 22 on Linux and Windows. Remove this when capacity returns.
+          - os: macos-latest
+            node: 22
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

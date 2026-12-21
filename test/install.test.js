@@ -137,6 +137,13 @@ test("envDependentServers flags launchers that read the env var without the plac
   assert.deepEqual(inst.envDependentServers("not json"), []);
 });
 
+test("classifyRef separates real pins from names and abbreviations", () => {
+  assert.equal(inst.classifyRef("a".repeat(40)), "sha");
+  assert.equal(inst.classifyRef("abc1234"), "short-sha");
+  assert.equal(inst.classifyRef("main"), "name");
+  assert.equal(inst.classifyRef("v1.2.0"), "name");
+});
+
 test("installSource: git form vs clone folder", () => {
   assert.equal(inst.installSource({ slug: "microsoft/power-platform-skills", subdir: "plugins/pcf" }), "microsoft/power-platform-skills#plugins/pcf");
   assert.equal(inst.installSource({ cloneDir: "/c/x" }), "/c/x");
@@ -190,6 +197,7 @@ function harness(t, extraEnv = {}) {
   // GitHub stand-in: serves the working tree of the local upstream (its latest commit) for raw.githubusercontent.com URLs.
   const fetchText = async (url) => {
     urls.push(url);
+    if (url === "https://api.github.com/repos/microsoft/power-platform-skills/commits/HEAD") return git(upstream.dir, "rev-parse", "HEAD");
     const m = /^https:\/\/raw\.githubusercontent\.com\/microsoft\/power-platform-skills\/[^/]+\/(.+)$/.exec(url);
     const file = m && path.join(upstream.dir, m[1]);
     if (!file || !fs.existsSync(file)) throw new Error(`HTTP 404 from ${url}`);
@@ -215,6 +223,9 @@ test("default install: straight from GitHub, no clone, --local, dataverse opt-in
   assert.ok(installs.length === 3 && installs.every((c) => c.includes("--local") && c.includes("--yes")));
   assert.ok(!fs.existsSync(h.dataDir), "no clone should be made in default mode");
   assert.match(h.text(), /Skipping dataverse/);
+  const head = git(h.upstream.dir, "rev-parse", "HEAD");
+  assert.match(h.text(), new RegExp(`latest commit ${head.slice(0, 12)}`));
+  assert.match(h.text(), new RegExp(`node install.js --yes --ref ${head}`));
   assert.equal(await h.go(["--yes", "--include-dataverse", "--dry-run"]), 0);
   assert.match(h.text(), /microsoft\/Dataverse-skills#\.github\/plugins\/dataverse/);
 });
@@ -256,6 +267,19 @@ test("--ref installs from a clone at that commit; the next unpinned run goes bac
   s = h.state();
   assert.ok("gamma" in s.local);
   assert.equal(s.local.alpha, "microsoft/power-platform-skills#plugins/alpha");
+});
+
+test("--ref warns for branch names and abbreviated hashes, not for a full hash", { skip: win }, async (t) => {
+  const h = harness(t);
+  await h.go(["--yes", "--dry-run", "--upstream", h.upstream.url, "--ref", h.upstream.first]);
+  assert.doesNotMatch(h.text(), /branch or tag name|abbreviated/);
+  assert.doesNotMatch(h.text(), /freeze a version later/); // already pinned
+  h.lines.length = 0;
+  await h.go(["--yes", "--dry-run", "--upstream", h.upstream.url, "--ref", "HEAD"]);
+  assert.match(h.text(), /branch or tag name/);
+  h.lines.length = 0;
+  await h.go(["--yes", "--dry-run", "--upstream", h.upstream.url, "--ref", h.upstream.first.slice(0, 8)]);
+  assert.match(h.text(), /abbreviated hash/);
 });
 
 test("a plugin already synced to the account is reported, not silently kept", { skip: win }, async (t) => {

@@ -58,12 +58,25 @@ the repo at that ref in a per-user folder and installs from that folder instead 
 macOS `~/Library/Application Support/power-platform-skills-devin`, Windows `%LOCALAPPDATA%\power-platform-skills-devin`).
 A later run without `--ref` goes back to installing straight from GitHub.
 
+**Upstream has no release tags**, so a pin is a commit. Use the **full 40-character hash**: git cannot fetch abbreviated ones, and a branch
+name (`main`) only pins until the branch moves (the installer warns about both). Every normal run prints upstream's latest commit and the
+command to freeze it:
+
+```sh
+node install.js --yes --ref <full-commit-hash>
+# or look one up yourself:
+git ls-remote https://github.com/microsoft/power-platform-skills HEAD
+```
+
+The printed hash is upstream's newest commit when the installer ran. Devin fetches its own copy at install time, so in the rare case upstream
+changed in between, they can differ. If that matters, install with `--ref`.
+
 ## Flags
 
 | Flag | Meaning |
 |---|---|
 | `--include-dataverse` | Also install `dataverse` (from `microsoft/Dataverse-skills`) |
-| `--ref <ref>` | Pin `microsoft/power-platform-skills` to a branch, tag or commit via a local clone (needs git). Default: upstream's default branch. |
+| `--ref <commit>` | Pin `microsoft/power-platform-skills` to a full commit hash via a local clone (needs git). Default: upstream's default branch. |
 | `--yes`, `-y` | Accept Devin's trust prompt (required when piped) |
 | `--reinstall` | Remove (`--local`) then re-install plugins that are already installed. Also detects plugins that were installed account-wide. |
 | `--no-install-tools` | Don't install `pac`/`az`; only report |

@@ -177,7 +177,7 @@ function run(cmd, args = [], opts = {}) {
 
 const defaultDeps = () => ({
   run,
-  fetchText: (url) => httpsGet(url),
+  fetchText: (url, headers) => httpsGet(url, headers),
   which: (cmd) => resolveCommand(cmd),
   out: makeOut(),
   platform: process.platform,
@@ -333,7 +333,7 @@ function syncRepo(d, { url, ref, dir }) {
   git(["remote", hasOrigin ? "set-url" : "add", "origin", url]);
   git(["fetch", "-q", "--depth", "1", "origin", ref || "HEAD"]);
   git(["checkout", "-q", "--detach", "-f", "FETCH_HEAD"]);
-  return git(["rev-parse", "--short", "HEAD"]);
+  return git(["rev-parse", "HEAD"]); // full hash: git cannot fetch abbreviated ones
 }
 
 // ── Prerequisites ─────────────────────────────────────────────
@@ -463,18 +463,18 @@ function signInFixes(s) {
 // ── Reading upstream over HTTPS ───────────────────────────────
 const MAX_BODY = 5 * 1024 * 1024;
 
-function httpsGet(url, redirects = 0) {
+function httpsGet(url, headers = {}, redirects = 0) {
   return new Promise((resolve, reject) => {
     let u;
     try { u = new URL(url); } catch { return reject(new Error("Invalid URL")); }
     if (u.protocol !== "https:") return reject(new Error("Only HTTPS URLs are allowed"));
-    const req = require("https").get(u, { headers: { "User-Agent": "power-platform-skills-devin-installer" }, timeout: 20_000 }, (res) => {
+    const req = require("https").get(u, { headers: { "User-Agent": "power-platform-skills-devin-installer", ...headers }, timeout: 20_000 }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume();
         let next;
         try { next = new URL(res.headers.location, u); } catch { return reject(new Error("Invalid redirect")); }
         if (redirects >= 3 || next.origin !== u.origin || next.protocol !== "https:") return reject(new Error(`Refusing redirect to ${next.origin}`));
-        return resolve(httpsGet(next.href, redirects + 1));
+        return resolve(httpsGet(next.href, headers, redirects + 1));
       }
       if (res.statusCode !== 200) { res.resume(); return reject(new Error(`HTTP ${res.statusCode} from ${u.href}`)); }
       let size = 0; const chunks = [];
@@ -536,6 +536,21 @@ function envDependentServers(mcpText) {
 function listedPlugins(output) {
   // `devin plugins list` has no documented machine-readable form; match names as whole tokens.
   return (name) => new RegExp(`(^|[^A-Za-z0-9._-])${name.replace(/[.]/g, "\\.")}([^A-Za-z0-9._-]|$)`, "m").test(output);
+}
+
+/** 'sha' (full 40-hex, a real pin), 'short-sha' (git cannot fetch it), or 'name' (branch/tag: may move). */
+function classifyRef(ref) {
+  if (/^[0-9a-f]{40}$/i.test(ref)) return "sha";
+  if (/^[0-9a-f]{7,39}$/i.test(ref)) return "short-sha";
+  return "name";
+}
+
+/** Upstream's newest commit, for telling the user what they can pin to later. Null when GitHub's API is unavailable. */
+async function latestUpstreamCommit(d) {
+  try {
+    const text = (await d.fetchText(`https://api.github.com/repos/${UPSTREAM_REPO}/commits/HEAD`, { Accept: "application/vnd.github.sha" })).trim();
+    return /^[0-9a-f]{40}$/.test(text) ? text : null;
+  } catch { return null; }
 }
 
 /** What we hand to `devin plugins install --local`: a clone folder (pinned mode) or `owner/repo#path`. */
@@ -615,6 +630,12 @@ async function main(argv = process.argv.slice(2), deps = {}) {
   const prereq = checkPrerequisites(d, options);
   if (prereq.gitMissing) return 1;
 
+  if (options.ref) {
+    const kind = classifyRef(options.ref);
+    if (kind === "name") out.warn(`--ref ${options.ref} is a branch or tag name. It pins only while that name keeps pointing at the same commit; use a full commit hash to freeze a version.`);
+    else if (kind === "short-sha") out.warn(`--ref ${options.ref} looks like an abbreviated hash. git can only fetch full 40-character hashes, so this will probably fail.`);
+  }
+
   out.header("Reading upstream");
   const dataDir = options.dataDir ? path.resolve(options.dataDir) : defaultDataDir(d);
   const upstreamUrl = options.upstream || `https://github.com/${UPSTREAM_REPO}.git`;
@@ -625,15 +646,17 @@ async function main(argv = process.argv.slice(2), deps = {}) {
     return synced.get(id);
   };
 
-  let upstream = null, manifest;
+  let upstream = null, manifest, commit = null;
   try {
     if (options.cloneMode) {
       upstream = sync("microsoft__power-platform-skills", upstreamUrl, options.ref);
       manifest = readMarketplace(upstream.dir);
-      out.ok(`${UPSTREAM_REPO} @ ${options.ref || "default branch"} (${upstream.rev}) — local clone, installed from folder`);
+      commit = upstream.rev;
+      out.ok(`${UPSTREAM_REPO} @ ${options.ref || "default branch"} (${commit.slice(0, 12)}) — local clone, installed from folder`);
     } else {
       manifest = await fetchMarketplace(d, null);
-      out.ok(`${UPSTREAM_REPO} (default branch) — installed straight from GitHub`);
+      commit = await latestUpstreamCommit(d);
+      out.ok(`${UPSTREAM_REPO} (default branch${commit ? `, latest commit ${commit.slice(0, 12)}` : ""}) — installed straight from GitHub`);
     }
   } catch (e) { out.fail(e.message); return 1; }
 
@@ -664,7 +687,7 @@ async function main(argv = process.argv.slice(2), deps = {}) {
   }
   out.info(`Plugins: ${plans.map((p) => p.name).join(", ") || "(none)"}`);
 
-  const report = { installed: [], updated: [], skipped: skipped.map((name) => ({ name, why: `opt-in (${OPT_IN_PLUGINS[name]})` })), failed: [], unverified: [], mcpWarnings };
+  const report = { installed: [], updated: [], skipped: skipped.map((name) => ({ name, why: `opt-in (${OPT_IN_PLUGINS[name]})` })), failed: [], unverified: [], mcpWarnings, commit };
   out.header("Installing into Devin (this machine only)");
   installPlugins(d, devin.file, plans, options, report);
 
@@ -712,6 +735,10 @@ function printSummary(d, { options, report, prereq, signIn }) {
   out.info("• Installed on this machine only: not synced to your Devin account, not in cloud sessions (they can't run local MCP servers / pac / az).");
   out.info("• Use a developer environment, not production: these skills can create, change and delete Power Platform resources.");
   out.info(`• Update later by re-running this installer${options.ref ? ` (pinned to ${options.ref})` : " (tracks upstream's default branch)"}.`);
+  if (report.commit && !options.ref) {
+    out.info(`• Upstream's latest commit when this ran: ${report.commit} (Devin fetches at install time, so it may differ if upstream moved just then).`);
+    out.info(`  To freeze a version later: node install.js --yes --ref ${report.commit}`);
+  }
   out.raw("");
 }
 
@@ -726,5 +753,5 @@ module.exports = {
   parseArgs, selectPlugins, isValidPluginName, parseMarketplaceManifest, readMarketplace, resolveSource,
   normalizeRepo, parsePacAuthList, sameIdentity, signInFixes, checkSignIn, findDevin, devinCliCandidates,
   defaultDataDir, syncRepo, listedPlugins, resolveCommand, run, main, makeOut, OPT_IN_PLUGINS,
-  envDependentServers, fetchMarketplace, rawUrl, installSource,
+  envDependentServers, fetchMarketplace, rawUrl, installSource, classifyRef, latestUpstreamCommit,
 };
