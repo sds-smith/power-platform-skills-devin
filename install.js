@@ -553,6 +553,8 @@ async function latestUpstreamCommit(d) {
   } catch { return null; }
 }
 
+const IN_PLACE_UPDATE_REFUSED = /could not be read; the installed version is kept/i;
+
 /** What we hand to `devin plugins install --local`: a clone folder (pinned mode) or `owner/repo#path`. */
 const installSource = (p) => p.cloneDir || `${p.slug}${p.subdir === "." ? "" : "#" + p.subdir}`;
 
@@ -573,23 +575,42 @@ function installPlugins(d, devinFile, plans, options, report) {
     if (p.error) { out.fail(`${p.name}: ${p.error}`); report.failed.push({ name: p.name, why: p.error }); continue; }
     const listed = isListed(p.devinName);
     if (options.dryRun) { out.info(`[dry run] would ${listed ? "update" : "install"} ${p.name} from ${installSource(p)}`); report.skipped.push({ name: p.name, why: "dry run" }); continue; }
-    if (listed && options.reinstall) {
+    const installArgs = ["plugins", "install", "--local", installSource(p), ...(options.yes ? ["--yes"] : [])];
+    const first = (text) => text.split("\n")[0];
+    // Remove only ever touches this machine's install (--local). If that is refused, the plugin is account-wide.
+    const removeLocal = () => {
       const rm = devin(["plugins", "remove", p.devinName, "--local"]);
-      if (!rm.ok) {
-        out.fail(`${p.name}: could not remove the existing install with --local: ${rm.output.split("\n")[0]}`);
-        out.info("This usually means it was installed WITHOUT --local, so it is synced to your Devin account and cloud sessions.");
-        out.info(`Remove it with:  devin plugins remove ${p.devinName}   then re-run this installer.`);
-        report.failed.push({ name: p.name, why: "existing install is not local-only" });
-        continue;
-      }
-    }
-    out.info(`${listed && !options.reinstall ? "Updating" : "Installing"} ${p.name}...`);
+      if (rm.ok) return true;
+      out.fail(`${p.name}: could not remove the existing install with --local: ${first(rm.output)}`);
+      out.info("This usually means it was installed WITHOUT --local, so it is synced to your Devin account and cloud sessions.");
+      out.info(`Remove it with:  devin plugins remove ${p.devinName}   then re-run this installer.`);
+      report.failed.push({ name: p.name, why: "existing install is not local-only" });
+      return false;
+    };
+    let removed = false;
+    if (listed && options.reinstall) { if (!removeLocal()) continue; removed = true; }
+
+    const updating = listed && !options.reinstall;
+    out.info(`${updating ? "Updating" : "Installing"} ${p.name}...`);
     // Re-installing over an existing install was observed to leave a single entry, so a re-run is also the update path.
-    const r = devin(["plugins", "install", "--local", installSource(p), ...(options.yes ? ["--yes"] : [])], { inherit: interactive });
+    let r = devin(installArgs, { inherit: interactive });
+    // Observed on Devin 3000.17.21: installing canvas-apps over an existing install fails with
+    // "the hooks ... could not be read; the installed version is kept", while a fresh install works.
+    if (!r.ok && updating && IN_PLACE_UPDATE_REFUSED.test(r.output)) {
+      out.warn(`${p.name}: Devin could not update it in place (${first(r.output)})`);
+      out.info("Removing this machine's copy and installing it fresh...");
+      if (!removeLocal()) continue;
+      removed = true;
+      r = devin(installArgs, { inherit: interactive });
+    }
     if (r.ok) {
-      out.ok(`${p.name} ${listed && !options.reinstall ? "updated" : "installed"} (this machine only)`);
-      (listed && !options.reinstall ? report.updated : report.installed).push(p.name);
-    } else { out.fail(`${p.name}: ${r.output.split("\n")[0]}`); report.failed.push({ name: p.name, why: r.output.split("\n")[0] }); }
+      out.ok(`${p.name} ${updating ? "updated" : "installed"} (this machine only)`);
+      (updating ? report.updated : report.installed).push(p.name);
+    } else if (removed) {
+      out.fail(`${p.name} was removed and could not be installed again: ${first(r.output)}`);
+      out.info(`It is currently NOT installed. Retry with:  devin plugins install --local ${installSource(p)} --yes`);
+      report.failed.push({ name: p.name, why: `removed, then re-install failed: ${first(r.output)}` });
+    } else { out.fail(`${p.name}: ${first(r.output)}`); report.failed.push({ name: p.name, why: first(r.output) }); }
   }
 
   if (options.dryRun) return;

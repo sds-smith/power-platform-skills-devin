@@ -105,6 +105,7 @@ Devin settings, permissions or sandbox configuration, and never handles, stores 
 - **"existing install is not local-only"** – the plugin was installed earlier without `--local` (e.g. from Devin's UI), so it syncs to your
   account. `devin plugins remove <name>`, then re-run.
 - **An MCP server shows a connection error** – see the first limitation above; `devin mcp list` shows what Devin launches.
+- **"could not be read; the installed version is kept"** – see the limitation above; the installer retries with remove + fresh install by itself.
 - **Plugins not in Customize → Plugins** – start a new session / restart Desktop (manifest changes apply to the next session).
 - **`pac`/`az` can't sign in or can't see their tokens from inside Devin** – check Devin's sandbox / permission settings. They may block
   the credential caches (`~/.azure`, pac's auth cache) or `login.microsoftonline.com` / `*.dynamics.com`. Sign in from a normal terminal first.
@@ -120,6 +121,12 @@ Devin settings, permissions or sandbox configuration, and never handles, stores 
   a server config but did not set either variable for these servers (also not with a `.devin-plugin/plugin.json` manifest, despite its docs).
   The skills still load; the installer lists the affected servers each run. The fix belongs upstream (pass `"${CLAUDE_PLUGIN_ROOT}"` as an argument) or in Devin.
   See [docs/upstream-issue.md](docs/upstream-issue.md). The installer does not work around this: that would mean editing upstream's files or your Devin configuration.
+- **Devin can refuse to update some plugins in place.** On Devin CLI 3000.17.21, re-installing `canvas-apps` over an existing install fails with
+  `the hooks of '…' could not be read; the installed version is kept`, while a fresh install works (also from a local folder).
+  `canvas-apps` is the only plugin that ships a non-empty root `hooks.json` (Copilot format) next to `hooks/hooks.json` (Claude format);
+  whether that is the cause is not confirmed. The installer handles it: it removes the plugin with `--local` (never the account-wide copy)
+  and installs it fresh, and if that second install fails it says the plugin is now missing and prints the command to retry.
+  See [docs/devin-issue.md](docs/devin-issue.md).
 - **Not verified on a real Devin:** the `--ref` clone path, and what `--reinstall` does for a plugin that was installed account-wide.
   Verified by hand: `--local` installs from a folder and from `owner/repo#path` appear in Devin Local and not in cloud sessions, and installing over an existing install leaves one entry.
 - `devin plugins list` has no documented machine-readable output, so verification is text matching.

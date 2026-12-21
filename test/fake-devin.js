@@ -27,6 +27,11 @@ if (args[0] === "plugins" && args[1] === "install") {
   const name = fs.existsSync(dir) ? JSON.parse(fs.readFileSync(path.join(dir, ".claude-plugin", "plugin.json"), "utf8")).name
     : path.posix.basename(dir.split("#")[1] || "");
   if (!name) done(1, `fake: cannot install ${dir}`);
+  // Behaviours observed on a real Devin: updating some plugins in place is refused, a fresh install works.
+  if (state.local[name] && (process.env.FAKE_DEVIN_INPLACE_FAIL || "").split(",").includes(name)) {
+    done(1, `Error: the hooks of 'https://github.com/x/y/plugins/${name}' could not be read; the installed version is kept`);
+  }
+  if (!state.local[name] && (process.env.FAKE_DEVIN_FRESH_FAIL || "").split(",").includes(name)) done(1, "Error: fresh install failed");
   state.local[name] = dir;
   done(0, `Installed ${name}`);
 }

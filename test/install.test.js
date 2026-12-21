@@ -191,7 +191,7 @@ function harness(t, extraEnv = {}) {
   fs.copyFileSync(path.join(__dirname, "fake-devin.js"), fake);
   fs.chmodSync(fake, 0o755);
   Object.assign(process.env, { FAKE_DEVIN_STATE: stateFile }, extraEnv);
-  t.after(() => { delete process.env.FAKE_DEVIN_STATE; delete process.env.FAKE_DEVIN_SIGNED_OUT; });
+  t.after(() => { for (const k of ["FAKE_DEVIN_STATE", "FAKE_DEVIN_SIGNED_OUT", "FAKE_DEVIN_INPLACE_FAIL", "FAKE_DEVIN_FRESH_FAIL"]) delete process.env[k]; });
   const lines = [];
   const urls = [];
   // GitHub stand-in: serves the working tree of the local upstream (its latest commit) for raw.githubusercontent.com URLs.
@@ -295,6 +295,43 @@ test("unreachable upstream manifest: clear failure, nothing installed", { skip: 
   assert.equal(await h.go(["--yes"], { fetchText: async (u) => { throw new Error(`HTTP 503 from ${u}`); } }), 1);
   assert.match(h.text(), /Could not read upstream's marketplace manifest/);
   assert.ok(!fs.existsSync(h.stateFile) || h.state().calls.every((c) => c[0] === "--version"));
+});
+
+test("in-place update refused by Devin: removes with --local and installs fresh", { skip: win }, async (t) => {
+  const h = harness(t, { FAKE_DEVIN_INPLACE_FAIL: "alpha" });
+  assert.equal(await h.go(["--yes"]), 0, h.text());
+  h.lines.length = 0;
+  assert.equal(await h.go(["--yes"]), 0, h.text());
+  assert.match(h.text(), /could not update it in place/);
+  assert.match(h.text(), /Updated \(re-installed from upstream\): alpha, beta, gamma/);
+  const calls = h.state().calls;
+  assert.equal(calls.filter((c) => c[1] === "remove" && c[2] === "alpha" && c.includes("--local")).length, 1);
+  assert.equal(calls.filter((c) => c[1] === "remove" && c[2] === "beta").length, 0, "other plugins are not removed");
+  assert.ok("alpha" in h.state().local);
+});
+
+test("fallback never removes an account-wide plugin; says so", { skip: win }, async (t) => {
+  const h = harness(t, { FAKE_DEVIN_INPLACE_FAIL: "alpha" });
+  fs.writeFileSync(h.stateFile, JSON.stringify({ local: { alpha: "x#plugins/alpha" }, personal: ["alpha"], calls: [] }));
+  assert.equal(await h.go(["--yes"]), 1);
+  assert.match(h.text(), /synced to your Devin account/);
+});
+
+test("if the fresh install fails after a removal, the plugin is reported as missing with a retry command", { skip: win }, async (t) => {
+  const h = harness(t, { FAKE_DEVIN_INPLACE_FAIL: "alpha", FAKE_DEVIN_FRESH_FAIL: "alpha" });
+  fs.writeFileSync(h.stateFile, JSON.stringify({ local: { alpha: "x#plugins/alpha" }, personal: [], calls: [] }));
+  assert.equal(await h.go(["--yes"]), 1);
+  assert.match(h.text(), /alpha was removed and could not be installed again/);
+  assert.match(h.text(), /currently NOT installed/);
+  assert.match(h.text(), /devin plugins install --local microsoft\/power-platform-skills#plugins\/alpha --yes/);
+  assert.ok(!("alpha" in h.state().local));
+});
+
+test("--reinstall that fails after removing also says the plugin is missing", { skip: win }, async (t) => {
+  const h = harness(t, { FAKE_DEVIN_FRESH_FAIL: "beta" });
+  fs.writeFileSync(h.stateFile, JSON.stringify({ local: { beta: "x#plugins/beta" }, personal: [], calls: [] }));
+  assert.equal(await h.go(["--yes", "--reinstall"]), 1);
+  assert.match(h.text(), /beta was removed and could not be installed again/);
 });
 
 test("piped without --yes: refuses rather than skipping the trust prompt", { skip: win }, async (t) => {
